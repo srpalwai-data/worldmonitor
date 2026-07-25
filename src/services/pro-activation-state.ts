@@ -898,8 +898,55 @@ export const ACTIVATION_EVENTS = {
   // without this event the denial cohort is indistinguishable from users who
   // chose to skip — the funnel would read a browser block as disinterest.
   stepBlocked: 'pro-activation-step-blocked',
+  // #5600: a step whose write genuinely errored. Distinct from `stepBlocked`:
+  // that one is the platform refusing, this one is our write failing. Without
+  // it the only trace of a failure was a `stepSkipped` plus an aggregate count
+  // on the exit event, so a day of broken day-0 activations read as user
+  // disinterest.
+  stepFailed: 'pro-activation-step-failed',
   exit: 'pro-activation-exit',
 } as const;
+
+/**
+ * How an in-flow confirm resolved. `blocked` means the platform refused in a
+ * way a retry cannot fix — a denied notification permission, which browsers
+ * never re-prompt for (#5609).
+ */
+export type ActivationConfirmResult = 'verified' | 'failed' | 'blocked';
+
+/**
+ * The step outcome a confirm result reports as, or null when the result is
+ * already reported through another channel.
+ *
+ * `blocked` maps to null on purpose: the shell fires its own `stepBlocked`
+ * event via `onBlockStep`, so emitting a step event here too would count one
+ * attempt twice — re-creating the mislabeled-funnel bug #5600 exists to fix,
+ * just with a different pair of labels.
+ */
+export function selectConfirmOutcome(
+  result: ActivationConfirmResult,
+): ActivationStepOutcome | null {
+  switch (result) {
+    case 'verified':
+      return 'confirmed';
+    case 'failed':
+      return 'failed';
+    case 'blocked':
+      return null;
+  }
+}
+
+/**
+ * Whether a failed `subscribeToPush` is worth reporting to Sentry.
+ *
+ * Only granted-then-failed is a real error. `denied` and `default` (the user
+ * dismissed the prompt without choosing) are both the documented AE3 user
+ * outcome and are the common case — reporting them would bury genuine failures
+ * under permission noise (#5600).
+ */
+export function shouldReportPushSubscribeFailure(permission: string): boolean {
+  return permission === 'granted';
+}
 
 /**
  * The set of activation telemetry event names. This is the single naming
@@ -911,17 +958,19 @@ export type ActivationEventName = (typeof ACTIVATION_EVENTS)[keyof typeof ACTIVA
 
 /**
  * The per-step telemetry event for an outcome, or null when the outcome is not
- * a tracked user action: `done` (nothing to do, pre-configured) and `failed`
- * (surfaced via the exit summary, not a dedicated step event) both emit none.
+ * a tracked user action: only `done` (nothing to do, pre-configured) emits
+ * none. `failed` has its own event since #5600 — folding it into the exit
+ * summary alone is what let a systemic write failure look like a skip.
  */
-export function selectStepEvent(outcome: ActivationStepOutcome): string | null {
+export function selectStepEvent(outcome: ActivationStepOutcome): ActivationEventName | null {
   switch (outcome) {
     case 'confirmed':
       return ACTIVATION_EVENTS.stepConfirmed;
     case 'skipped':
       return ACTIVATION_EVENTS.stepSkipped;
-    case 'done':
     case 'failed':
+      return ACTIVATION_EVENTS.stepFailed;
+    case 'done':
       return null;
   }
 }
